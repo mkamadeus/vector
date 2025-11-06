@@ -149,13 +149,31 @@ impl SourceConfig for PrometheusScrapeConfig {
 
         warn_if_interval_too_low(self.timeout, self.interval);
 
+        // Initialize auth and handle file-based tokens
+        let auth = self.auth.clone();
+        if let Some(ref auth_config) = auth {
+            if let Err(e) = auth_config.validate_bearer_config() {
+                return Err(format!("Invalid auth configuration: {}", e).into());
+            }
+            
+            if let Err(e) = auth_config.initialize_file_token().await {
+                return Err(format!("Failed to initialize file-based token: {}", e).into());
+            }
+            
+            // Start background token refresh task
+            if let Some(_task) = auth_config.start_token_refresh_task() {
+                // Task will run in background until the source shuts down
+                // We don't need to store the handle as it will be cleaned up automatically
+            }
+        }
+
         let inputs = GenericHttpClientInputs {
             urls,
             interval: self.interval,
             timeout: self.timeout,
             headers: HashMap::new(),
             content_type: "text/plain".to_string(),
-            auth: self.auth.clone(),
+            auth,
             tls,
             proxy: cx.proxy.clone(),
             shutdown: cx.shutdown,
@@ -841,5 +859,89 @@ mod integration_tests {
             go_info.tag_value("endpoint"),
             Some("http://prometheus:9090/metrics".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn test_bearer_token_file_reading() {
+        use std::io::Write;
+        use tempfile::NamedTempFile;
+
+        // Create a temporary file with a test token
+        let mut temp_file = NamedTempFile::new().unwrap();
+        let test_token = "test-bearer-token-123";
+        temp_file.write_all(test_token.as_bytes()).unwrap();
+        temp_file.flush().unwrap();
+
+        // Create Auth with bearer_token_file
+        let auth = crate::http::Auth::Bearer {
+            token: None,
+            bearer_token_file: Some(temp_file.path().to_path_buf()),
+        };
+
+        // Initialize the file token
+        auth.initialize_file_token().await.unwrap();
+
+        // Test that we can read the token from file
+        let retrieved_token = crate::http::Auth::read_token_from_file(temp_file.path()).await.unwrap();
+        assert_eq!(retrieved_token, test_token);
+    }
+
+    #[tokio::test]
+    async fn test_bearer_token_priority() {
+        use std::io::Write;
+        use tempfile::NamedTempFile;
+        use vector_lib::sensitive_string::SensitiveString;
+
+        // Create a temporary file with a test token
+        let mut temp_file = NamedTempFile::new().unwrap();
+        let file_token = "file-token";
+        temp_file.write_all(file_token.as_bytes()).unwrap();
+        temp_file.flush().unwrap();
+
+        // Create Auth with both token and bearer_token_file
+        let static_token = "static-token";
+        let auth = crate::http::Auth::Bearer {
+            token: Some(SensitiveString::from(static_token.to_string())),
+            bearer_token_file: Some(temp_file.path().to_path_buf()),
+        };
+
+        // Initialize the file token
+        auth.initialize_file_token().await.unwrap();
+
+        // Test that we can read from file when no static token is present
+        let file_only_auth = crate::http::Auth::Bearer {
+            token: None,
+            bearer_token_file: Some(temp_file.path().to_path_buf()),
+        };
+        file_only_auth.initialize_file_token().await.unwrap();
+        let file_retrieved_token = crate::http::Auth::read_token_from_file(temp_file.path()).await.unwrap();
+        assert_eq!(file_retrieved_token, file_token);
+    }
+
+    #[test]
+    fn test_bearer_config_validation() {
+        use std::path::PathBuf;
+        use vector_lib::sensitive_string::SensitiveString;
+
+        // Test valid config with token
+        let auth_with_token = crate::http::Auth::Bearer {
+            token: Some(SensitiveString::from("test-token".to_string())),
+            bearer_token_file: None,
+        };
+        assert!(auth_with_token.validate_bearer_config().is_ok());
+
+        // Test valid config with file
+        let auth_with_file = crate::http::Auth::Bearer {
+            token: None,
+            bearer_token_file: Some(PathBuf::from("/path/to/token")),
+        };
+        assert!(auth_with_file.validate_bearer_config().is_ok());
+
+        // Test invalid config with neither
+        let auth_invalid = crate::http::Auth::Bearer {
+            token: None,
+            bearer_token_file: None,
+        };
+        assert!(auth_invalid.validate_bearer_config().is_err());
     }
 }

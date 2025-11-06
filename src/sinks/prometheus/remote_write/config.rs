@@ -157,7 +157,8 @@ impl SinkConfig for RemoteWriteConfig {
             }
             Some(PrometheusRemoteWriteAuth::Bearer { token }) => {
                 Some(Auth::Basic(crate::http::Auth::Bearer {
-                    token: token.clone(),
+                    token: Some(token.clone()),
+                    bearer_token_file: None,
                 }))
             }
             #[cfg(feature = "aws-core")]

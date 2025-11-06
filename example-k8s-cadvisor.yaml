@@ -1,0 +1,20 @@
+sources:
+  cadvisor:
+    type: prometheus_scrape
+    endpoints:
+      - https://localhost:10250/metrics/cadvisor
+    auth:
+      strategy: bearer
+      bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+    tls:
+      verify_certificate: false
+    scrape_interval_secs: 30
+    scrape_timeout_secs: 10
+
+sinks:
+  console:
+    type: console
+    inputs:
+      - cadvisor
+    encoding:
+      codec: json

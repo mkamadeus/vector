@@ -320,9 +320,11 @@ fn authorized<T: HttpBody>(req: &Request<T>, auth: &Option<Auth>) -> bool {
                     )
                     .as_str(),
                 )),
-                Auth::Bearer { token } => Some(HeaderValue::from_str(
-                    format!("Bearer {}", token.inner()).as_str(),
-                )),
+                Auth::Bearer { token, bearer_token_file: _ } => {
+                    token.as_ref().map(|token_value| HeaderValue::from_str(
+                        format!("Bearer {}", token_value.inner()).as_str(),
+                    ))
+                },
                 #[cfg(feature = "aws-core")]
                 _ => None,
             };
@@ -719,7 +721,8 @@ mod tests {
         let events = vec![event1, event2];
 
         let auth_config = Auth::Bearer {
-            token: SensitiveString::from("token".to_string()),
+            token: Some(SensitiveString::from("token".to_string())),
+            bearer_token_file: None,
         };
 
         let response_result =
@@ -755,7 +758,8 @@ mod tests {
         let events = vec![event1, event2];
 
         let server_auth_config = Auth::Bearer {
-            token: SensitiveString::from("token".to_string()),
+            token: Some(SensitiveString::from("token".to_string())),
+            bearer_token_file: None,
         };
 
         let response_result =
@@ -772,7 +776,8 @@ mod tests {
         let events = vec![event1, event2];
 
         let server_auth_config = Auth::Bearer {
-            token: SensitiveString::from("token".to_string()),
+            token: Some(SensitiveString::from("token".to_string())),
+            bearer_token_file: None,
         };
 
         let client_auth_config = Auth::Basic {

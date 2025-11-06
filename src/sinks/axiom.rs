@@ -116,7 +116,8 @@ impl SinkConfig for AxiomConfig {
             uri: self.build_endpoint().try_into()?,
             compression: self.compression,
             auth: Some(HttpAuthConfig::Bearer {
-                token: self.token.clone(),
+                token: Some(self.token.clone()),
+                bearer_token_file: None,
             }),
             method: HttpMethod::Post,
             tls: self.tls.clone(),

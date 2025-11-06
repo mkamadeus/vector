@@ -258,7 +258,8 @@ mod tests {
         trace_init();
 
         let auth = Some(Auth::Bearer {
-            token: "OiJIUzI1NiIsInR5cCI6IkpXVCJ".to_string().into(),
+            token: Some("OiJIUzI1NiIsInR5cCI6IkpXVCJ".to_string().into()),
+            bearer_token_file: None,
         });
         let auth_clone = auth.clone();
         let addr = next_addr();
@@ -406,13 +407,15 @@ mod tests {
                                     let hdr = req.headers().get("Authorization");
                                     if let Some(h) = hdr {
                                         match a {
-                                            Auth::Bearer { token } => {
-                                                if format!("Bearer {}", token.inner())
-                                                    != h.to_str().unwrap()
-                                                {
-                                                    return Err(
-                                                        http::Response::<Option<String>>::new(None),
-                                                    );
+                                            Auth::Bearer { token, bearer_token_file: _ } => {
+                                                if let Some(token_value) = token {
+                                                    if format!("Bearer {}", token_value.inner())
+                                                        != h.to_str().unwrap()
+                                                    {
+                                                        return Err(
+                                                            http::Response::<Option<String>>::new(None),
+                                                        );
+                                                    }
                                                 }
                                             }
                                             Auth::Basic {

@@ -3,6 +3,7 @@ use std::{
     collections::HashMap,
     fmt,
     net::SocketAddr,
+    sync::{Arc, RwLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -24,6 +25,7 @@ use rand::Rng;
 use serde_with::serde_as;
 use snafu::{ResultExt, Snafu};
 use tokio::time::Instant;
+
 use tower::{Layer, Service};
 use tower_http::{
     classify::{ServerErrorsAsFailures, SharedClassifier},
@@ -270,7 +272,7 @@ impl<B> fmt::Debug for HttpClient<B> {
 /// HTTP authentication should be used with HTTPS only, as the authentication credentials are passed as an
 /// HTTP header without any additional encryption beyond what is provided by the transport itself.
 #[configurable_component]
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 #[serde(deny_unknown_fields, rename_all = "snake_case", tag = "strategy")]
 #[configurable(metadata(docs::enum_tag_description = "The authentication strategy to use."))]
 pub enum Auth {
@@ -296,7 +298,13 @@ pub enum Auth {
     /// The bearer token value (OAuth2, JWT, etc.) is passed as-is.
     Bearer {
         /// The bearer authentication token.
-        token: SensitiveString,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        token: Option<SensitiveString>,
+
+        /// Path to file containing the bearer authentication token.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[configurable(metadata(docs::examples = "/var/run/secrets/kubernetes.io/serviceaccount/token"))]
+        bearer_token_file: Option<std::path::PathBuf>,
     },
 
     #[cfg(feature = "aws-core")]
@@ -308,6 +316,151 @@ pub enum Auth {
         /// The AWS service name to use for signing.
         service: String,
     },
+}
+
+impl PartialEq for Auth {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Auth::Basic { user: u1, password: p1 }, Auth::Basic { user: u2, password: p2 }) => {
+                u1 == u2 && p1 == p2
+            }
+            (
+                Auth::Bearer { token: t1, bearer_token_file: f1 },
+                Auth::Bearer { token: t2, bearer_token_file: f2 },
+            ) => t1 == t2 && f1 == f2,
+            #[cfg(feature = "aws-core")]
+            (Auth::Aws { auth: a1, service: s1 }, Auth::Aws { auth: a2, service: s2 }) => {
+                a1 == a2 && s1 == s2
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Auth {}
+
+#[derive(Debug)]
+#[allow(dead_code)]
+struct TokenCache {
+    token: String,
+    last_read: std::time::Instant,
+}
+
+#[allow(dead_code)]
+impl TokenCache {
+    fn new(token: String) -> Self {
+        Self {
+            token,
+            last_read: std::time::Instant::now(),
+        }
+    }
+
+    fn is_expired(&self, refresh_interval: Duration) -> bool {
+        self.last_read.elapsed() >= refresh_interval
+    }
+}
+
+static TOKEN_CACHE: std::sync::LazyLock<Arc<RwLock<HashMap<std::path::PathBuf, TokenCache>>>> =
+    std::sync::LazyLock::new(|| Arc::new(RwLock::new(HashMap::new())));
+
+impl Auth {
+    pub async fn read_token_from_file(path: &std::path::Path) -> Result<String, std::io::Error> {
+        let content = tokio::fs::read_to_string(path).await?;
+        let token = content.trim();
+        if token.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Token file is empty",
+            ));
+        }
+        Ok(token.to_string())
+    }
+
+    /// Initialize file-based token by reading it and caching it
+    pub async fn initialize_file_token(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        match self {
+            Auth::Bearer { token, bearer_token_file } => {
+                if token.is_none() && bearer_token_file.is_some() {
+                    let file_path = bearer_token_file.as_ref().unwrap();
+                    let initial_token = Self::read_token_from_file(file_path).await?;
+                    
+                    let mut cache = TOKEN_CACHE.write().unwrap();
+                    cache.insert(file_path.clone(), TokenCache::new(initial_token));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Start background token refresh task for file-based tokens
+    pub fn start_token_refresh_task(&self) -> Option<tokio::task::JoinHandle<()>> {
+        match self {
+            Auth::Bearer { token, bearer_token_file } => {
+                if token.is_none() && bearer_token_file.is_some() {
+                    let file_path = bearer_token_file.clone().unwrap();
+                    
+                    Some(tokio::spawn(async move {
+                        let mut interval = tokio::time::interval(Duration::from_secs(60));
+                        loop {
+                            interval.tick().await;
+                            
+                            match Self::read_token_from_file(&file_path).await {
+                                Ok(new_token) => {
+                                    if let Ok(mut cache) = TOKEN_CACHE.write() {
+                                        cache.insert(file_path.clone(), TokenCache::new(new_token));
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        message = "Failed to refresh token from file",
+                                        path = %file_path.display(),
+                                        error = %e
+                                    );
+                                }
+                            }
+                        }
+                    }))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn get_bearer_token_sync(&self) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        match self {
+            Auth::Bearer { token, bearer_token_file } => {
+                // Priority: token first, then cached file token
+                if let Some(static_token) = token {
+                    Ok(static_token.inner().to_string())
+                } else if let Some(file_path) = bearer_token_file {
+                    let cache = TOKEN_CACHE.read().unwrap();
+                    if let Some(cached) = cache.get(file_path) {
+                        Ok(cached.token.clone())
+                    } else {
+                        Err("Token file not initialized. Call initialize_file_token first.".into())
+                    }
+                } else {
+                    Err("Bearer auth requires either 'token' or 'bearer_token_file'".into())
+                }
+            }
+            _ => Err("Not a Bearer auth".into()),
+        }
+    }
+
+    pub fn validate_bearer_config(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        match self {
+            Auth::Bearer { token, bearer_token_file } => {
+                if token.is_none() && bearer_token_file.is_none() {
+                    return Err("Bearer auth requires either 'token' or 'bearer_token_file'".into());
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 pub trait MaybeAuth: Sized {
@@ -342,9 +495,16 @@ impl Auth {
                 let auth = Authorization::basic(user.as_str(), password.inner());
                 map.typed_insert(auth);
             }
-            Auth::Bearer { token } => match Authorization::bearer(token.inner()) {
-                Ok(auth) => map.typed_insert(auth),
-                Err(error) => error!(message = "Invalid bearer token.", token = %token, %error),
+            Auth::Bearer { token: _, bearer_token_file: _ } => {
+                match self.get_bearer_token_sync() {
+                    Ok(token_value) => {
+                        match Authorization::bearer(&token_value) {
+                            Ok(auth) => map.typed_insert(auth),
+                            Err(error) => error!(message = "Invalid bearer token.", %error),
+                        }
+                    }
+                    Err(error) => error!(message = "Failed to get bearer token.", %error),
+                }
             },
             #[cfg(feature = "aws-core")]
             _ => {}
